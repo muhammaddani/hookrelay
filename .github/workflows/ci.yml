@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Vet, Test (-race), Benchmarks & Static Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Download modules
+        run: go mod download
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit & concurrency integration tests with race detector
+        run: go test -race -v ./...
+
+      - name: Run micro-benchmarks
+        run: go test -run=^$ -bench=. -benchmem -benchtime=200ms ./internal/dispatcher
+
+      - name: Cross-compile static binaries (Linux & Windows)
+        run: |
+          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -o bin/hookrelay-linux-amd64 ./cmd/hookrelay
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o bin/hookrelay-windows-amd64.exe ./cmd/hookrelay

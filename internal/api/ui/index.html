@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>HookRelay — Reliable Webhook Delivery &amp; DLQ Console</title>
+  <style>
+    :root { --bg:#0b1020; --card:#131a2e; --border:#24304f; --text:#e5ecff; --muted:#93a4cc; --green:#22c55e; --red:#ef4444; --amber:#f59e0b; --blue:#3b82f6; }
+    * { box-sizing:border-box; font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+    body { margin:0; background:var(--bg); color:var(--text); padding:24px; }
+    .wrap { max-width:1240px; margin:0 auto; display:grid; gap:20px; }
+    header { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; border-bottom:1px solid var(--border); padding-bottom:16px; }
+    h1 { margin:0; font-size:22px; }
+    .sub { color:var(--muted); font-size:13px; margin-top:4px; }
+    .kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:12px; }
+    .kpi { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px; }
+    .kpi .val { font-size:24px; font-weight:700; margin-top:4px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:18px; }
+    h2 { margin:0 0 12px; font-size:16px; display:flex; justify-content:space-between; align-items:center; }
+    table { width:100%; border-collapse:collapse; font-size:13px; }
+    th, td { text-align:left; padding:9px 10px; border-bottom:1px solid var(--border); vertical-align:top; }
+    th { color:var(--muted); font-size:11px; text-transform:uppercase; }
+    code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:12px; }
+    .pill { display:inline-block; padding:2px 8px; border-radius:6px; font-size:11px; font-weight:700; }
+    .DELIVERED { background:rgba(34,197,94,.18); color:var(--green); }
+    .RETRY_SCHEDULED, .PENDING, .IN_FLIGHT { background:rgba(245,158,11,.18); color:#fcd34d; }
+    .DEAD_LETTER { background:rgba(239,68,68,.2); color:#fca5a5; }
+    button { border:0; border-radius:8px; padding:6px 12px; font-weight:600; cursor:pointer; font-size:12px; }
+    .btn-replay { background:var(--blue); color:#fff; }
+    .btn-ghost { background:#1c2744; color:var(--text); border:1px solid var(--border); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>HookRelay — Event-Driven Webhook Delivery Platform</h1>
+        <div class="sub">HMAC-SHA256 Signatures · Idempotency Keys · Exponential Backoff &amp; Jitter · Dead-Letter Queue Replay · Prometheus /metrics</div>
+      </div>
+      <div style="display:flex;gap:8px;">
+        <a href="/metrics" style="color:#93c5fd;font-size:13px;text-decoration:none;align-self:center;">Prometheus /metrics</a>
+        <button class="btn-ghost" onclick="refreshAll()">Refresh</button>
+      </div>
+    </header>
+
+    <section class="kpis" id="kpis"></section>
+
+    <section class="card">
+      <h2><span>Deliveries &amp; Dead-Letter Queue</span></h2>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead><tr><th>Delivery ID</th><th>Tenant</th><th>Event</th><th>Destination</th><th>Status</th><th>Attempts</th><th>HTTP / Latency</th><th>Action</th></tr></thead>
+          <tbody id="deliveries-body"></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+  <script>
+    async function refreshAll() {
+      const [sRes, dRes] = await Promise.all([fetch('/api/v1/stats'), fetch('/api/v1/deliveries')]);
+      const stats = await sRes.json();
+      const del = await dRes.json();
+      const by = stats.store.by_status || {};
+      document.getElementById('kpis').innerHTML = `
+        <div class="kpi"><div class="sub">Endpoints</div><div class="val">${stats.store.total_endpoints}</div></div>
+        <div class="kpi"><div class="sub">Events Ingested</div><div class="val">${stats.store.total_events}</div></div>
+        <div class="kpi"><div class="sub">Delivered</div><div class="val" style="color:#22c55e">${by.DELIVERED || 0}</div></div>
+        <div class="kpi"><div class="sub">Retrying / Pending</div><div class="val" style="color:#fcd34d">${(by.RETRY_SCHEDULED || 0) + (by.PENDING || 0)}</div></div>
+        <div class="kpi"><div class="sub">Dead-Letter Queue</div><div class="val" style="color:#fca5a5">${by.DEAD_LETTER || 0}</div></div>
+        <div class="kpi"><div class="sub">Avg Latency</div><div class="val">${(stats.avg_latency_ms || 0).toFixed(1)} ms</div></div>
+      `;
+      const rows = del.deliveries || [];
+      document.getElementById('deliveries-body').innerHTML = rows.length ? rows.map(d => `
+        <tr>
+          <td><code>${d.id}</code></td>
+          <td><code>${d.tenant_id}</code></td>
+          <td><code>${d.event_type}</code></td>
+          <td><code>${d.endpoint_url}</code></td>
+          <td><span class="pill ${d.status}">${d.status}</span></td>
+          <td>${d.attempt_count} / ${d.max_attempts}</td>
+          <td>${d.last_status_code || '-'} · ${d.last_latency_ms || 0}ms</td>
+          <td>${d.status === 'DEAD_LETTER' ? `<button class="btn-replay" onclick="replay('${d.id}')">Replay DLQ</button>` : '—'}</td>
+        </tr>
+      `).join('') : '<tr><td colspan="8" class="sub">No deliveries yet.</td></tr>';
+    }
+    async function replay(id) {
+      await fetch(`/api/v1/deliveries/${id}/replay`, { method: 'POST' });
+      await refreshAll();
+    }
+    refreshAll();
+    setInterval(refreshAll, 3000);
+  </script>
+</body>
+</html>

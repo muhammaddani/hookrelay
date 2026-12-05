@@ -1,0 +1,12 @@
+/bin/
+/dist/
+*.exe
+*.db
+*.db-wal
+*.db-shm
+/hookrelay
+.env
+.env.*
+.vscode/
+.idea/
+.DS_Store

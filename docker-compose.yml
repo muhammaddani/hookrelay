@@ -1,0 +1,13 @@
+services:
+  hookrelay:
+    build: .
+    container_name: hookrelay
+    ports:
+      - "8090:8090"
+    command: ["--listen", "0.0.0.0:8090", "--db", "/data/hookrelay.db", "--workers", "16", "--allow-private"]
+    volumes:
+      - hookrelay_data:/data
+    restart: unless-stopped
+
+volumes:
+  hookrelay_data:

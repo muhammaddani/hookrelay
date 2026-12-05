@@ -3,90 +3,311 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>HookRelay — Reliable Webhook Delivery &amp; DLQ Console</title>
+  <title>HookRelay — Webhook Delivery &amp; DLQ Workbench</title>
   <style>
-    :root { --bg:#0b1020; --card:#131a2e; --border:#24304f; --text:#e5ecff; --muted:#93a4cc; --green:#22c55e; --red:#ef4444; --amber:#f59e0b; --blue:#3b82f6; }
-    * { box-sizing:border-box; font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
-    body { margin:0; background:var(--bg); color:var(--text); padding:24px; }
-    .wrap { max-width:1240px; margin:0 auto; display:grid; gap:20px; }
-    header { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; border-bottom:1px solid var(--border); padding-bottom:16px; }
-    h1 { margin:0; font-size:22px; }
-    .sub { color:var(--muted); font-size:13px; margin-top:4px; }
-    .kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:12px; }
-    .kpi { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px; }
-    .kpi .val { font-size:24px; font-weight:700; margin-top:4px; }
-    .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:18px; }
-    h2 { margin:0 0 12px; font-size:16px; display:flex; justify-content:space-between; align-items:center; }
-    table { width:100%; border-collapse:collapse; font-size:13px; }
-    th, td { text-align:left; padding:9px 10px; border-bottom:1px solid var(--border); vertical-align:top; }
-    th { color:var(--muted); font-size:11px; text-transform:uppercase; }
-    code { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:12px; }
-    .pill { display:inline-block; padding:2px 8px; border-radius:6px; font-size:11px; font-weight:700; }
-    .DELIVERED { background:rgba(34,197,94,.18); color:var(--green); }
-    .RETRY_SCHEDULED, .PENDING, .IN_FLIGHT { background:rgba(245,158,11,.18); color:#fcd34d; }
-    .DEAD_LETTER { background:rgba(239,68,68,.2); color:#fca5a5; }
-    button { border:0; border-radius:8px; padding:6px 12px; font-weight:600; cursor:pointer; font-size:12px; }
-    .btn-replay { background:var(--blue); color:#fff; }
-    .btn-ghost { background:#1c2744; color:var(--text); border:1px solid var(--border); }
+    :root {
+      --bg: #fafafa;
+      --surface: #ffffff;
+      --subtle: #f4f4f5;
+      --rule: #e4e4e7;
+      --rule-strong: #d4d4d8;
+      --ink: #18181b;
+      --muted: #52525b;
+      --faint: #71717a;
+      --green: #059669;
+      --green-bg: #ecfdf5;
+      --amber: #b45309;
+      --amber-bg: #fffbeb;
+      --red: #dc2626;
+      --red-bg: #fef2f2;
+      --mono: ui-monospace, "IBM Plex Mono", SFMono-Regular, Menlo, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: 13.5px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+    .topbar {
+      background: var(--surface);
+      border-bottom: 1px solid var(--rule);
+      padding: 0 28px;
+      height: 58px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 15px;
+      letter-spacing: -0.02em;
+    }
+    .brand-tag {
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--muted);
+      background: var(--subtle);
+      border: 1px solid var(--rule);
+      padding: 2px 7px;
+      border-radius: 4px;
+    }
+    .nav-actions {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-size: 12.5px;
+    }
+    .nav-link {
+      font-family: var(--mono);
+      color: var(--muted);
+      text-decoration: none;
+      border-bottom: 1px solid transparent;
+    }
+    .nav-link:hover { color: var(--ink); border-bottom-color: var(--ink); }
+
+    .container {
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 24px 28px 40px;
+      display: grid;
+      gap: 20px;
+    }
+
+    /* Unified Telemetry Strip (Stripe/Linear style) */
+    .telemetry {
+      display: grid;
+      grid-template-columns: repeat(6, 1fr);
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: 6px;
+      overflow: hidden;
+    }
+    .t-cell {
+      padding: 16px 18px;
+      border-right: 1px solid var(--rule);
+    }
+    .t-cell:last-child { border-right: 0; }
+    .t-label {
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--faint);
+      margin-bottom: 4px;
+    }
+    .t-val {
+      font-family: var(--mono);
+      font-size: 22px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      letter-spacing: -0.03em;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: 6px;
+      overflow: hidden;
+    }
+    .card-head {
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--rule);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .card-head h2 {
+      margin: 0;
+      font-size: 14.5px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+    .tabs { display: flex; gap: 4px; }
+    .tab {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      padding: 5px 10px;
+      border-radius: 4px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .tab.active {
+      background: var(--subtle);
+      color: var(--ink);
+      border-color: var(--rule-strong);
+      font-weight: 600;
+    }
+
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td {
+      text-align: left;
+      padding: 11px 16px;
+      border-bottom: 1px solid var(--rule);
+      vertical-align: middle;
+    }
+    th {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--faint);
+      background: var(--subtle);
+    }
+    tbody tr:last-child td { border-bottom: 0; }
+    tbody tr:hover { background: #fafafa; }
+    code { font-family: var(--mono); font-size: 12px; }
+    .num { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 12px; color: var(--muted); }
+
+    .status {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 4px;
+    }
+    .status i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; display: inline-block; }
+    .DELIVERED { color: var(--green); background: var(--green-bg); border: 1px solid rgba(5,150,105,.25); }
+    .RETRY_SCHEDULED, .PENDING, .IN_FLIGHT { color: var(--amber); background: var(--amber-bg); border: 1px solid rgba(180,83,9,.25); }
+    .DEAD_LETTER { color: var(--red); background: var(--red-bg); border: 1px solid rgba(220,38,38,.28); }
+
+    .btn-primary {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 6px 11px;
+      border-radius: 4px;
+      border: 1px solid var(--ink);
+      background: var(--ink);
+      color: #fff;
+      cursor: pointer;
+    }
+    .btn-primary:hover { opacity: 0.88; }
+    .btn-outline {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 6px 11px;
+      border-radius: 4px;
+      border: 1px solid var(--rule-strong);
+      background: var(--surface);
+      color: var(--ink);
+      cursor: pointer;
+    }
+    .btn-outline:hover { background: var(--subtle); }
+    .empty { padding: 20px; text-align: center; color: var(--faint); font-size: 13px; }
+    @media (max-width: 960px) {
+      .telemetry { grid-template-columns: repeat(3, 1fr); }
+      .t-cell { border-bottom: 1px solid var(--rule); }
+    }
   </style>
 </head>
 <body>
-  <div class="wrap">
-    <header>
-      <div>
-        <h1>HookRelay — Event-Driven Webhook Delivery Platform</h1>
-        <div class="sub">HMAC-SHA256 Signatures · Idempotency Keys · Exponential Backoff &amp; Jitter · Dead-Letter Queue Replay · Prometheus /metrics</div>
-      </div>
-      <div style="display:flex;gap:8px;">
-        <a href="/metrics" style="color:#93c5fd;font-size:13px;text-decoration:none;align-self:center;">Prometheus /metrics</a>
-        <button class="btn-ghost" onclick="refreshAll()">Refresh</button>
-      </div>
-    </header>
+  <header class="topbar">
+    <div class="brand">
+      <span>HookRelay</span>
+      <span class="brand-tag">HMAC-SHA256 · IDEMPOTENCY · DLQ</span>
+    </div>
+    <div class="nav-actions">
+      <a class="nav-link" href="/metrics">Prometheus /metrics ↗</a>
+      <button class="btn-outline" onclick="refreshAll()">Refresh</button>
+    </div>
+  </header>
 
-    <section class="kpis" id="kpis"></section>
+  <main class="container">
+    <section class="telemetry" id="kpis"></section>
 
     <section class="card">
-      <h2><span>Deliveries &amp; Dead-Letter Queue</span></h2>
+      <div class="card-head">
+        <h2>Outbound Deliveries &amp; Dead-Letter Queue</h2>
+        <div class="tabs">
+          <button class="tab active" onclick="setFilter('', this)">All</button>
+          <button class="tab" onclick="setFilter('DELIVERED', this)">Delivered</button>
+          <button class="tab" onclick="setFilter('RETRY_SCHEDULED', this)">Retrying</button>
+          <button class="tab" onclick="setFilter('DEAD_LETTER', this)">Dead-Letter</button>
+        </div>
+      </div>
       <div style="overflow-x:auto;">
         <table>
-          <thead><tr><th>Delivery ID</th><th>Tenant</th><th>Event</th><th>Destination</th><th>Status</th><th>Attempts</th><th>HTTP / Latency</th><th>Action</th></tr></thead>
+          <thead>
+            <tr>
+              <th>Delivery ID</th>
+              <th>Tenant</th>
+              <th>Event Type</th>
+              <th>Destination URL</th>
+              <th>Status</th>
+              <th>Attempts</th>
+              <th>HTTP / Latency</th>
+              <th>Action</th>
+            </tr>
+          </thead>
           <tbody id="deliveries-body"></tbody>
         </table>
       </div>
     </section>
-  </div>
+  </main>
+
   <script>
+    let currentFilter = '';
+
+    function setFilter(status, btn) {
+      currentFilter = status;
+      document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+      if (btn) btn.classList.add('active');
+      refreshAll();
+    }
+
     async function refreshAll() {
-      const [sRes, dRes] = await Promise.all([fetch('/api/v1/stats'), fetch('/api/v1/deliveries')]);
+      const q = currentFilter ? `?status=${encodeURIComponent(currentFilter)}` : '';
+      const [sRes, dRes] = await Promise.all([fetch('/api/v1/stats'), fetch('/api/v1/deliveries' + q)]);
       const stats = await sRes.json();
       const del = await dRes.json();
       const by = stats.store.by_status || {};
+
       document.getElementById('kpis').innerHTML = `
-        <div class="kpi"><div class="sub">Endpoints</div><div class="val">${stats.store.total_endpoints}</div></div>
-        <div class="kpi"><div class="sub">Events Ingested</div><div class="val">${stats.store.total_events}</div></div>
-        <div class="kpi"><div class="sub">Delivered</div><div class="val" style="color:#22c55e">${by.DELIVERED || 0}</div></div>
-        <div class="kpi"><div class="sub">Retrying / Pending</div><div class="val" style="color:#fcd34d">${(by.RETRY_SCHEDULED || 0) + (by.PENDING || 0)}</div></div>
-        <div class="kpi"><div class="sub">Dead-Letter Queue</div><div class="val" style="color:#fca5a5">${by.DEAD_LETTER || 0}</div></div>
-        <div class="kpi"><div class="sub">Avg Latency</div><div class="val">${(stats.avg_latency_ms || 0).toFixed(1)} ms</div></div>
+        <div class="t-cell"><div class="t-label">Endpoints</div><div class="t-val">${stats.store.total_endpoints}</div></div>
+        <div class="t-cell"><div class="t-label">Events Ingested</div><div class="t-val">${stats.store.total_events}</div></div>
+        <div class="t-cell"><div class="t-label">Delivered</div><div class="t-val" style="color:var(--green)">${by.DELIVERED || 0}</div></div>
+        <div class="t-cell"><div class="t-label">Retrying / Queue</div><div class="t-val" style="color:var(--amber)">${(by.RETRY_SCHEDULED || 0) + (by.PENDING || 0)}</div></div>
+        <div class="t-cell"><div class="t-label">Dead-Letter Queue</div><div class="t-val" style="color:var(--red)">${by.DEAD_LETTER || 0}</div></div>
+        <div class="t-cell"><div class="t-label">Avg Latency</div><div class="t-val">${(stats.avg_latency_ms || 0).toFixed(1)}ms</div></div>
       `;
+
       const rows = del.deliveries || [];
       document.getElementById('deliveries-body').innerHTML = rows.length ? rows.map(d => `
         <tr>
           <td><code>${d.id}</code></td>
-          <td><code>${d.tenant_id}</code></td>
+          <td><strong>${d.tenant_id}</strong></td>
           <td><code>${d.event_type}</code></td>
-          <td><code>${d.endpoint_url}</code></td>
-          <td><span class="pill ${d.status}">${d.status}</span></td>
-          <td>${d.attempt_count} / ${d.max_attempts}</td>
-          <td>${d.last_status_code || '-'} · ${d.last_latency_ms || 0}ms</td>
-          <td>${d.status === 'DEAD_LETTER' ? `<button class="btn-replay" onclick="replay('${d.id}')">Replay DLQ</button>` : '—'}</td>
+          <td><code style="color:var(--muted)">${d.endpoint_url}</code></td>
+          <td><span class="status ${d.status}"><i></i>${d.status}</span></td>
+          <td class="num">${d.attempt_count} / ${d.max_attempts}</td>
+          <td class="num">${d.last_status_code || 'ERR'} · ${d.last_latency_ms || 0}ms</td>
+          <td>${d.status === 'DEAD_LETTER' ? `<button class="btn-primary" onclick="replay('${d.id}')">Replay DLQ</button>` : '<span class="num">—</span>'}</td>
         </tr>
-      `).join('') : '<tr><td colspan="8" class="sub">No deliveries yet.</td></tr>';
+      `).join('') : '<tr><td colspan="8" class="empty">No deliveries match this filter.</td></tr>';
     }
+
     async function replay(id) {
       await fetch(`/api/v1/deliveries/${id}/replay`, { method: 'POST' });
       await refreshAll();
     }
+
     refreshAll();
     setInterval(refreshAll, 3000);
   </script>

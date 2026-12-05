@@ -9,6 +9,12 @@
 
 ---
 
+## Embedded Operations & DLQ Console
+
+![HookRelay Operations & Dead-Letter Queue Console](docs/dashboard.png)
+
+---
+
 ## Architecture
 
 ```mermaid

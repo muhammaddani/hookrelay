@@ -18,6 +18,15 @@ import (
 	"github.com/muhammaddani/hookrelay/internal/store"
 )
 
+const adminToken = "test-admin-token"
+
+// adminRequest builds a request authenticated as the operator.
+func adminRequest(method, target string, body io.Reader) *http.Request {
+	r := httptest.NewRequest(method, target, body)
+	r.Header.Set("Authorization", "Bearer "+adminToken)
+	return r
+}
+
 func TestEndToEndIdempotencyHMACRetriesDLQAndReplay(t *testing.T) {
 	st, err := store.Open(":memory:")
 	if err != nil {
@@ -66,10 +75,10 @@ func TestEndToEndIdempotencyHMACRetriesDLQAndReplay(t *testing.T) {
 	defer cancel()
 	go disp.Run(ctx)
 
-	srv := api.NewServer(st, disp, ratelimit.New(50, time.Minute), true)
+	srv := api.NewServer(st, disp, ratelimit.New(50, time.Minute), true, adminToken)
 
 	// 1. Register endpoint with max_attempts = 2
-	epReq := httptest.NewRequest(http.MethodPost, "/api/v1/endpoints", bytes.NewBufferString(
+	epReq := adminRequest(http.MethodPost, "/api/v1/endpoints", bytes.NewBufferString(
 		`{"tenant_id":"acme","url":"`+receiver.URL+`","secret":"`+epSecret+`","event_types":["invoice.paid"],"max_attempts":2}`,
 	))
 	epRec := httptest.NewRecorder()
@@ -80,7 +89,7 @@ func TestEndToEndIdempotencyHMACRetriesDLQAndReplay(t *testing.T) {
 
 	// 2. Ingest event twice with the SAME Idempotency-Key -> deduplicated!
 	evBody := `{"tenant_id":"acme","event_type":"invoice.paid","payload":{"invoice_id":"inv_100"}}`
-	req1 := httptest.NewRequest(http.MethodPost, "/api/v1/events", bytes.NewBufferString(evBody))
+	req1 := adminRequest(http.MethodPost, "/api/v1/events", bytes.NewBufferString(evBody))
 	req1.Header.Set("Idempotency-Key", "idem-inv-100")
 	rec1 := httptest.NewRecorder()
 	srv.ServeHTTP(rec1, req1)
@@ -88,7 +97,7 @@ func TestEndToEndIdempotencyHMACRetriesDLQAndReplay(t *testing.T) {
 		t.Fatalf("1st ingest failed: %d %s", rec1.Code, rec1.Body.String())
 	}
 
-	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/events", bytes.NewBufferString(evBody))
+	req2 := adminRequest(http.MethodPost, "/api/v1/events", bytes.NewBufferString(evBody))
 	req2.Header.Set("Idempotency-Key", "idem-inv-100")
 	rec2 := httptest.NewRecorder()
 	srv.ServeHTTP(rec2, req2)
@@ -100,7 +109,7 @@ func TestEndToEndIdempotencyHMACRetriesDLQAndReplay(t *testing.T) {
 	var dlqID string
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		list, _ := st.ListDeliveries(string(store.StatusDeadLetter), 10)
+		list, _ := st.ListDeliveries("", string(store.StatusDeadLetter), 10)
 		if len(list) == 1 {
 			dlqID = list[0].ID
 			break
@@ -113,7 +122,7 @@ func TestEndToEndIdempotencyHMACRetriesDLQAndReplay(t *testing.T) {
 
 	// 4. Heal receiver and replay from DLQ via REST API
 	failMode.Store(false)
-	replayReq := httptest.NewRequest(http.MethodPost, "/api/v1/deliveries/"+dlqID+"/replay", nil)
+	replayReq := adminRequest(http.MethodPost, "/api/v1/deliveries/"+dlqID+"/replay", nil)
 	replayRec := httptest.NewRecorder()
 	srv.ServeHTTP(replayRec, replayReq)
 	if replayRec.Code != http.StatusAccepted {
@@ -133,7 +142,7 @@ func TestEndToEndIdempotencyHMACRetriesDLQAndReplay(t *testing.T) {
 
 	// 5. Verify Prometheus /metrics endpoint reports DELIVERED=1
 	mRec := httptest.NewRecorder()
-	srv.ServeHTTP(mRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	srv.ServeHTTP(mRec, adminRequest(http.MethodGet, "/metrics", nil))
 	if mRec.Code != http.StatusOK || !bytes.Contains(mRec.Body.Bytes(), []byte(`hookrelay_deliveries_status{status="DELIVERED"} 1`)) {
 		t.Fatalf("unexpected /metrics output:\n%s", mRec.Body.String())
 	}

@@ -1,5 +1,5 @@
 // k6 load benchmark for HookRelay event ingestion & idempotent fan-out.
-// Run: k6 run -e BASE_URL=http://127.0.0.1:8090 benchmarks/k6-load.js
+// Run: k6 run -e BASE_URL=http://127.0.0.1:8090 -e ADMIN_TOKEN=$HOOKRELAY_ADMIN_TOKEN benchmarks/k6-load.js
 import http from 'k6/http';
 import { check, sleep } from 'k6';
 
@@ -16,6 +16,10 @@ export const options = {
 };
 
 const BASE_URL = __ENV.BASE_URL || 'http://127.0.0.1:8090';
+const HEADERS = {
+  'Content-Type': 'application/json',
+  Authorization: `Bearer ${__ENV.ADMIN_TOKEN}`,
+};
 
 export function setup() {
   http.post(
@@ -26,7 +30,7 @@ export function setup() {
       event_types: ['payment.succeeded'],
       max_attempts: 3,
     }),
-    { headers: { 'Content-Type': 'application/json' } },
+    { headers: HEADERS },
   );
 }
 
@@ -41,7 +45,7 @@ export default function () {
     }),
     {
       headers: {
-        'Content-Type': 'application/json',
+        ...HEADERS,
         'Idempotency-Key': idemKey,
       },
     },

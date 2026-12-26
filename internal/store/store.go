@@ -30,7 +30,7 @@ type Endpoint struct {
 	ID          string    `json:"id"`
 	TenantID    string    `json:"tenant_id"`
 	URL         string    `json:"url"`
-	Secret      string    `json:"secret"`
+	Secret      string    `json:"secret,omitempty"` // returned only by CreateEndpoint
 	EventTypes  []string  `json:"event_types"`
 	MaxAttempts int       `json:"max_attempts"`
 	Enabled     bool      `json:"enabled"`
@@ -65,9 +65,13 @@ type Delivery struct {
 	LastStatusCode int            `json:"last_status_code,omitempty"`
 	LastError      string         `json:"last_error,omitempty"`
 	LastLatencyMs  int64          `json:"last_latency_ms,omitempty"`
-	NextAttemptAt  time.Time      `json:"next_attempt_at"`
-	UpdatedAt      time.Time      `json:"updated_at"`
-	CreatedAt      time.Time      `json:"created_at"`
+	// NextAttemptAt is when the delivery is next due. While IN_FLIGHT it is the claim's
+	// lease expiry, and it also identifies the claim: only its holder may record an outcome.
+	NextAttemptAt time.Time `json:"next_attempt_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
+	CreatedAt     time.Time `json:"created_at"`
+	// Recovered marks a claim taken over from a worker that never finished.
+	Recovered bool `json:"-"`
 }
 
 // MetricsSnapshot summarizes operational counts for Prometheus and the dashboard.
@@ -140,6 +144,13 @@ func Open(dsn string) (*Store, error) {
 	);
 	CREATE INDEX IF NOT EXISTS idx_deliveries_due ON deliveries(status, next_attempt_at);
 	CREATE INDEX IF NOT EXISTS idx_deliveries_tenant ON deliveries(tenant_id, created_at DESC);
+
+	CREATE TABLE IF NOT EXISTS api_keys (
+		id TEXT PRIMARY KEY,
+		tenant_id TEXT NOT NULL,
+		key_hash TEXT NOT NULL UNIQUE,
+		created_at TEXT NOT NULL
+	);
 	`
 	if _, err := db.Exec(schema); err != nil {
 		_ = db.Close()
@@ -183,7 +194,7 @@ func (s *Store) CreateEndpoint(ep Endpoint) (Endpoint, error) {
 	return ep, nil
 }
 
-// ListEndpoints returns all registered endpoints (optionally filtered by tenantID).
+// ListEndpoints returns all registered endpoints (optionally filtered by tenantID), without their secrets.
 func (s *Store) ListEndpoints(tenantID string) ([]Endpoint, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -192,12 +203,12 @@ func (s *Store) ListEndpoints(tenantID string) ([]Endpoint, error) {
 	var err error
 	if tenantID != "" {
 		rows, err = s.db.Query(
-			`SELECT id, tenant_id, url, secret, event_types_json, max_attempts, enabled, created_at
+			`SELECT id, tenant_id, url, event_types_json, max_attempts, enabled, created_at
 			 FROM endpoints WHERE tenant_id = ? ORDER BY created_at DESC`, tenantID,
 		)
 	} else {
 		rows, err = s.db.Query(
-			`SELECT id, tenant_id, url, secret, event_types_json, max_attempts, enabled, created_at
+			`SELECT id, tenant_id, url, event_types_json, max_attempts, enabled, created_at
 			 FROM endpoints ORDER BY created_at DESC`,
 		)
 	}
@@ -211,7 +222,7 @@ func (s *Store) ListEndpoints(tenantID string) ([]Endpoint, error) {
 		var ep Endpoint
 		var typesRaw, createdRaw string
 		var enabledInt int
-		if err := rows.Scan(&ep.ID, &ep.TenantID, &ep.URL, &ep.Secret, &typesRaw, &ep.MaxAttempts, &enabledInt, &createdRaw); err != nil {
+		if err := rows.Scan(&ep.ID, &ep.TenantID, &ep.URL, &typesRaw, &ep.MaxAttempts, &enabledInt, &createdRaw); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(typesRaw), &ep.EventTypes)
@@ -350,8 +361,9 @@ func (s *Store) IngestEvent(ev Event) (Event, []Delivery, bool, error) {
 	return ev, deliveries, false, nil
 }
 
-// ClaimDueDeliveries atomically transitions up to limit due PENDING/RETRY_SCHEDULED rows to IN_FLIGHT.
-func (s *Store) ClaimDueDeliveries(now time.Time, limit int) ([]Delivery, error) {
+// ClaimDueDeliveries atomically transitions up to limit due rows to IN_FLIGHT, leased until now+lease.
+// IN_FLIGHT rows whose lease has expired are due again, so work held by a crashed process is recovered.
+func (s *Store) ClaimDueDeliveries(now time.Time, limit int, lease time.Duration) ([]Delivery, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -370,7 +382,7 @@ func (s *Store) ClaimDueDeliveries(now time.Time, limit int) ([]Delivery, error)
 		`SELECT id, event_id, endpoint_id, tenant_id, endpoint_url, endpoint_secret, event_type, payload, trace_id,
 		        status, attempt_count, max_attempts, last_status_code, last_error, last_latency_ms, next_attempt_at, updated_at, created_at
 		 FROM deliveries
-		 WHERE status IN ('PENDING', 'RETRY_SCHEDULED') AND next_attempt_at <= ?
+		 WHERE status IN ('PENDING', 'RETRY_SCHEDULED', 'IN_FLIGHT') AND next_attempt_at <= ?
 		 ORDER BY next_attempt_at ASC
 		 LIMIT ?`,
 		nowStr, limit,
@@ -390,12 +402,15 @@ func (s *Store) ClaimDueDeliveries(now time.Time, limit int) ([]Delivery, error)
 	}
 	_ = rows.Close()
 
+	leaseUntil := now.UTC().Add(lease)
 	for i := range claimed {
+		claimed[i].Recovered = claimed[i].Status == StatusInFlight
 		claimed[i].Status = StatusInFlight
+		claimed[i].NextAttemptAt = leaseUntil
 		claimed[i].UpdatedAt = now.UTC()
 		if _, err := tx.Exec(
-			`UPDATE deliveries SET status = ?, updated_at = ? WHERE id = ?`,
-			string(StatusInFlight), nowStr, claimed[i].ID,
+			`UPDATE deliveries SET status = ?, next_attempt_at = ?, updated_at = ? WHERE id = ?`,
+			string(StatusInFlight), leaseUntil.Format(time.RFC3339Nano), nowStr, claimed[i].ID,
 		); err != nil {
 			return nil, err
 		}
@@ -407,31 +422,70 @@ func (s *Store) ClaimDueDeliveries(now time.Time, limit int) ([]Delivery, error)
 	return claimed, nil
 }
 
-// MarkAttemptOutcome updates a delivery after an HTTP dispatch attempt.
+// RenewLease extends d's claim to until. It returns false if d is no longer held by this claim.
+func (s *Store) RenewLease(d *Delivery, until time.Time) (bool, error) {
+	held, err := s.updateClaimed(*d, StatusInFlight, d.AttemptCount, d.LastStatusCode, d.LastError, d.LastLatencyMs, until)
+	if held {
+		d.NextAttemptAt = until.UTC()
+	}
+	return held, err
+}
+
+// ReleaseClaim returns a claimed but unattempted delivery to the queue without using up an attempt.
+func (s *Store) ReleaseClaim(d Delivery) error {
+	status := StatusPending
+	if d.AttemptCount > 0 {
+		status = StatusRetryScheduled
+	}
+	_, err := s.updateClaimed(d, status, d.AttemptCount, d.LastStatusCode, d.LastError, d.LastLatencyMs, time.Now())
+	return err
+}
+
+// MarkAttemptOutcome records the result of an HTTP dispatch attempt. It returns false, changing
+// nothing, if the claim's lease expired and the delivery was taken over in the meantime.
 func (s *Store) MarkAttemptOutcome(
-	id string,
+	d Delivery,
 	status DeliveryStatus,
 	attemptCount int,
 	statusCode int,
 	lastErr string,
 	latencyMs int64,
 	nextAttempt time.Time,
-) error {
+) (bool, error) {
+	return s.updateClaimed(d, status, attemptCount, statusCode, lastErr, latencyMs, nextAttempt)
+}
+
+// updateClaimed updates a delivery only while it is still held by the claim d was returned from.
+func (s *Store) updateClaimed(
+	d Delivery,
+	status DeliveryStatus,
+	attemptCount int,
+	statusCode int,
+	lastErr string,
+	latencyMs int64,
+	nextAttempt time.Time,
+) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
-	_, err := s.db.Exec(
+	res, err := s.db.Exec(
 		`UPDATE deliveries
 		 SET status = ?, attempt_count = ?, last_status_code = ?, last_error = ?, last_latency_ms = ?, next_attempt_at = ?, updated_at = ?
-		 WHERE id = ?`,
-		string(status), attemptCount, statusCode, lastErr, latencyMs, nextAttempt.UTC().Format(time.RFC3339Nano), nowStr, id,
+		 WHERE id = ? AND status = 'IN_FLIGHT' AND next_attempt_at = ?`,
+		string(status), attemptCount, statusCode, lastErr, latencyMs, nextAttempt.UTC().Format(time.RFC3339Nano), nowStr,
+		d.ID, d.NextAttemptAt.UTC().Format(time.RFC3339Nano),
 	)
-	return err
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	return affected == 1, err
 }
 
 // ReplayDeadLetter moves a DEAD_LETTER delivery back to PENDING for immediate re-dispatch.
-func (s *Store) ReplayDeadLetter(id string) (Delivery, error) {
+// A non-empty tenantID limits it to that tenant's deliveries.
+func (s *Store) ReplayDeadLetter(id, tenantID string) (Delivery, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -440,8 +494,8 @@ func (s *Store) ReplayDeadLetter(id string) (Delivery, error) {
 	res, err := s.db.Exec(
 		`UPDATE deliveries
 		 SET status = 'PENDING', attempt_count = 0, last_error = '', next_attempt_at = ?, updated_at = ?
-		 WHERE id = ? AND status = 'DEAD_LETTER'`,
-		nowStr, nowStr, id,
+		 WHERE id = ? AND status = 'DEAD_LETTER' AND (? = '' OR tenant_id = ?)`,
+		nowStr, nowStr, id, tenantID, tenantID,
 	)
 	if err != nil {
 		return Delivery{}, err
@@ -459,29 +513,27 @@ func (s *Store) ReplayDeadLetter(id string) (Delivery, error) {
 	return scanDelivery(row)
 }
 
-// ListDeliveries returns recent deliveries optionally filtered by status.
-func (s *Store) ListDeliveries(statusFilter string, limit int) ([]Delivery, error) {
+// ListDeliveries returns recent deliveries optionally filtered by tenant and status.
+func (s *Store) ListDeliveries(tenantID, statusFilter string, limit int) ([]Delivery, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if limit <= 0 {
 		limit = 100
 	}
-	var rows *sql.Rows
-	var err error
-	if statusFilter != "" {
-		rows, err = s.db.Query(
-			`SELECT id, event_id, endpoint_id, tenant_id, endpoint_url, endpoint_secret, event_type, payload, trace_id,
-			        status, attempt_count, max_attempts, last_status_code, last_error, last_latency_ms, next_attempt_at, updated_at, created_at
-			 FROM deliveries WHERE status = ? ORDER BY created_at DESC LIMIT ?`, statusFilter, limit,
-		)
-	} else {
-		rows, err = s.db.Query(
-			`SELECT id, event_id, endpoint_id, tenant_id, endpoint_url, endpoint_secret, event_type, payload, trace_id,
-			        status, attempt_count, max_attempts, last_status_code, last_error, last_latency_ms, next_attempt_at, updated_at, created_at
-			 FROM deliveries ORDER BY created_at DESC LIMIT ?`, limit,
-		)
+	query := `SELECT id, event_id, endpoint_id, tenant_id, endpoint_url, endpoint_secret, event_type, payload, trace_id,
+	        status, attempt_count, max_attempts, last_status_code, last_error, last_latency_ms, next_attempt_at, updated_at, created_at
+	 FROM deliveries WHERE 1 = 1`
+	var args []any
+	if tenantID != "" {
+		query += ` AND tenant_id = ?`
+		args = append(args, tenantID)
 	}
+	if statusFilter != "" {
+		query += ` AND status = ?`
+		args = append(args, statusFilter)
+	}
+	rows, err := s.db.Query(query+` ORDER BY created_at DESC LIMIT ?`, append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}

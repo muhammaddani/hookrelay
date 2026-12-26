@@ -15,6 +15,9 @@ import (
 	"github.com/muhammaddani/hookrelay/internal/store"
 )
 
+// maxBodyBytes bounds how much of a request body is held in memory and stored per event.
+const maxBodyBytes = 1 << 20
+
 //go:embed ui/index.html
 var uiFS embed.FS
 
@@ -24,16 +27,19 @@ type Server struct {
 	dispatcher   *dispatcher.Dispatcher
 	limiter      *ratelimit.Limiter
 	allowPrivate bool
+	adminToken   string
 	mux          *http.ServeMux
 }
 
 // NewServer wires HTTP endpoints around the store, worker dispatcher, and rate limiter.
-func NewServer(st *store.Store, disp *dispatcher.Dispatcher, lim *ratelimit.Limiter, allowPrivate bool) *Server {
+// An empty adminToken disables admin access.
+func NewServer(st *store.Store, disp *dispatcher.Dispatcher, lim *ratelimit.Limiter, allowPrivate bool, adminToken string) *Server {
 	s := &Server{
 		store:        st,
 		dispatcher:   disp,
 		limiter:      lim,
 		allowPrivate: allowPrivate,
+		adminToken:   adminToken,
 		mux:          http.NewServeMux(),
 	}
 	s.routes()
@@ -47,12 +53,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) routes() {
 	s.mux.HandleFunc("/", s.handleIndex)
 	s.mux.HandleFunc("/health", s.handleHealth)
-	s.mux.HandleFunc("/metrics", s.handleMetrics)
-	s.mux.HandleFunc("/api/v1/stats", s.handleStats)
-	s.mux.HandleFunc("/api/v1/endpoints", s.handleEndpoints)
-	s.mux.HandleFunc("/api/v1/events", s.handleEvents)
-	s.mux.HandleFunc("/api/v1/deliveries", s.handleDeliveries)
-	s.mux.HandleFunc("/api/v1/deliveries/", s.handleDeliveryAction)
+	s.mux.HandleFunc("/metrics", s.adminOnly(s.handleMetrics))
+	s.mux.HandleFunc("/api/v1/stats", s.adminOnly(s.handleStats))
+	s.mux.HandleFunc("/api/v1/keys", s.adminOnly(s.handleKeys))
+	s.mux.HandleFunc("/api/v1/keys/", s.adminOnly(s.handleKeyRevoke))
+	s.mux.HandleFunc("/api/v1/endpoints", s.authed(s.handleEndpoints))
+	s.mux.HandleFunc("/api/v1/events", s.authed(s.handleEvents))
+	s.mux.HandleFunc("/api/v1/deliveries", s.authed(s.handleDeliveries))
+	s.mux.HandleFunc("/api/v1/deliveries/", s.authed(s.handleDeliveryAction))
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -113,10 +121,14 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	_, _ = fmt.Fprintf(w, "hookrelay_delivery_latency_ms_sum %d\n", s.dispatcher.Counters.TotalLatencyMs.Load())
 }
 
-func (s *Server) handleEndpoints(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleEndpoints(w http.ResponseWriter, r *http.Request, p principal) {
 	switch r.Method {
 	case http.MethodGet:
-		tenantID := r.URL.Query().Get("tenant_id")
+		tenantID, ok := p.scope(r.URL.Query().Get("tenant_id"))
+		if !ok {
+			writeWrongTenant(w)
+			return
+		}
 		eps, err := s.store.ListEndpoints(tenantID)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -132,10 +144,15 @@ func (s *Server) handleEndpoints(w http.ResponseWriter, r *http.Request) {
 			EventTypes  []string `json:"event_types"`
 			MaxAttempts int      `json:"max_attempts"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		if !decodeBody(w, r, &body) {
 			return
 		}
+		tenantID, ok := p.scope(body.TenantID)
+		if !ok {
+			writeWrongTenant(w)
+			return
+		}
+		body.TenantID = tenantID
 		if strings.TrimSpace(body.TenantID) == "" || strings.TrimSpace(body.URL) == "" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "tenant_id and url are required"})
 			return
@@ -162,7 +179,7 @@ func (s *Server) handleEndpoints(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, p principal) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -172,10 +189,15 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		EventType string          `json:"event_type"`
 		Payload   json.RawMessage `json:"payload"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+	if !decodeBody(w, r, &body) {
 		return
 	}
+	tenantID, ok := p.scope(body.TenantID)
+	if !ok {
+		writeWrongTenant(w)
+		return
+	}
+	body.TenantID = tenantID
 	if strings.TrimSpace(body.TenantID) == "" || strings.TrimSpace(body.EventType) == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "tenant_id and event_type are required"})
 		return
@@ -224,13 +246,17 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleDeliveries(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleDeliveries(w http.ResponseWriter, r *http.Request, p principal) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	statusFilter := r.URL.Query().Get("status")
-	list, err := s.store.ListDeliveries(statusFilter, 100)
+	tenantID, ok := p.scope(r.URL.Query().Get("tenant_id"))
+	if !ok {
+		writeWrongTenant(w)
+		return
+	}
+	list, err := s.store.ListDeliveries(tenantID, r.URL.Query().Get("status"), 100)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -238,7 +264,7 @@ func (s *Server) handleDeliveries(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"deliveries": list})
 }
 
-func (s *Server) handleDeliveryAction(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleDeliveryAction(w http.ResponseWriter, r *http.Request, p principal) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -250,7 +276,7 @@ func (s *Server) handleDeliveryAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	dlv, err := s.store.ReplayDeadLetter(parts[0])
+	dlv, err := s.store.ReplayDeadLetter(parts[0], p.tenantID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "dead-letter delivery not found"})
@@ -263,6 +289,24 @@ func (s *Server) handleDeliveryAction(w http.ResponseWriter, r *http.Request) {
 		s.dispatcher.Wake()
 	}
 	writeJSON(w, http.StatusAccepted, dlv)
+}
+
+// decodeBody decodes a JSON request body of at most maxBodyBytes into v. On failure it writes the
+// error response and returns false.
+func decodeBody(w http.ResponseWriter, r *http.Request, v any) bool {
+	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes)).Decode(v)
+	var tooLarge *http.MaxBytesError
+	switch {
+	case err == nil:
+		return true
+	case errors.As(err, &tooLarge):
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{
+			"error": fmt.Sprintf("request body exceeds %d bytes", maxBodyBytes),
+		})
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+	}
+	return false
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

@@ -19,11 +19,12 @@
 
 ```mermaid
 flowchart LR
-    Prod["Producer Service"] -->|"POST /api/v1/events + Idempotency-Key"| API["HookRelay HTTP API"]
-    API --> RL["Per-Tenant Sliding-Window Rate Limiter"]
+    Prod["Producer Service"] -->|"POST /api/v1/events + API key + Idempotency-Key"| API["HookRelay HTTP API"]
+    API --> Auth["Bearer Auth (admin token / tenant API key)"]
+    Auth --> RL["Per-Tenant Sliding-Window Rate Limiter"]
     RL --> Store[("Transactional SQL Store\n(Endpoints, Events, Deliveries, DLQ)")]
 
-    Store -->|"Atomic Claim (PENDING / RETRY_SCHEDULED)"| Pool["Concurrent Worker Pool (N Goroutines)"]
+    Store -->|"Atomic Leased Claim (due or abandoned)"| Pool["Concurrent Worker Pool (N Goroutines)"]
     Pool --> SSRF["Outbound SSRF Guard"]
     SSRF --> Sign["HMAC-SHA256 Signer + W3C traceparent"]
     Sign -->|"HTTP POST"| Dest["Tenant Webhook Endpoint"]
@@ -40,11 +41,14 @@ flowchart LR
 
 ## Key Production Capabilities
 
+- **Authenticated, Tenant-Scoped API:** Every API route and `/metrics` requires a bearer token. Tenant API keys are stored as hashes and only reach their own tenant's data. Endpoint secrets are returned once, at creation.
+- **Crash Recovery:** Workers hold deliveries under a lease. If the process dies mid-delivery, the delivery is attempted again once the lease expires (50 seconds by default).
 - **HMAC-SHA256 Signed Webhooks & Replay Protection:** Every outbound request carries `X-HookRelay-Timestamp`, `X-HookRelay-Signature: v1=<hmac>`, and `X-HookRelay-Delivery-ID`, verified in constant time (`crypto/subtle`) with configurable replay tolerance.
 - **Transactional Idempotency Keys:** `UNIQUE(tenant_id, idempotency_key)` deduplicates producer retries atomically, preventing duplicate downstream webhook fan-outs.
 - **Concurrent Worker Pool & Backoff with Jitter:** Configurable `N` worker goroutines with exponential backoff + jitter, `429 Retry-After` support, and graceful `SIGINT`/`SIGTERM` drain.
 - **Dead-Letter Queue (DLQ) & 1-Click Replay:** Exhausted deliveries move to `DEAD_LETTER` and can be replayed via `POST /api/v1/deliveries/{id}/replay` or the embedded Operations Console (`/`).
-- **SSRF Protection:** Blocks loopback, RFC1918 private networks, link-local, and cloud metadata IPs (`169.254.169.254`) by default.
+- **SSRF Protection:** Blocks loopback, private, link-local, reserved, and cloud metadata IPs (`169.254.169.254`) by default. The address is checked as each connection opens, so a DNS answer that changes after registration cannot bypass it. Redirects are never followed.
+- **Bounded Requests:** Request bodies over 1 MiB are rejected with `413 Request Entity Too Large`.
 - **Observability:** Structured JSON logging (`log/slog`), W3C OpenTelemetry `traceparent` header propagation, and native Prometheus **`GET /metrics`**.
 
 ---
@@ -55,21 +59,53 @@ flowchart LR
 
 ```bash
 go build -o hookrelay ./cmd/hookrelay
+export HOOKRELAY_ADMIN_TOKEN=$(openssl rand -hex 32)
 ./hookrelay --listen 127.0.0.1:8090 --workers 16 --allow-private
 ```
 
-Open the embedded Operations Console at `http://127.0.0.1:8090/` or scrape Prometheus metrics at `http://127.0.0.1:8090/metrics`.
+Open the embedded Operations Console at `http://127.0.0.1:8090/` and sign in with the admin token. If `HOOKRELAY_ADMIN_TOKEN` is not set, HookRelay generates a token for that run and prints it to stderr. It refuses to start without one when listening on a non-loopback address.
+
+### Authentication
+
+Send credentials as `Authorization: Bearer <token>`. `/health` and the console page itself are public.
+
+| Credential | Access |
+|---|---|
+| Admin token (`HOOKRELAY_ADMIN_TOKEN`, at least 16 characters) | Everything, for all tenants, including `/metrics`, `/api/v1/stats` and `/api/v1/keys` |
+| Tenant API key (`hrk_…`) | Endpoints, events, deliveries and replay of its own tenant. `tenant_id` may be omitted |
+
+Manage tenant keys with `POST /api/v1/keys`, `GET /api/v1/keys` and `DELETE /api/v1/keys/{id}`. A key's value is shown only when it is created. HookRelay does not terminate TLS, so put it behind an HTTPS proxy when it is reachable from a network.
+
+Prometheus needs the admin token to scrape `/metrics`:
+
+```yaml
+scrape_configs:
+  - job_name: hookrelay
+    authorization:
+      credentials_file: /etc/prometheus/hookrelay-token
+    static_configs:
+      - targets: ["127.0.0.1:8090"]
+```
 
 ### Register an Endpoint & Ingest an Idempotent Event
 
 ```bash
-# 1. Register a webhook destination
+# 1. Issue an API key for the tenant, then copy "key" from the response
+curl -sS -X POST http://127.0.0.1:8090/api/v1/keys \
+  -H "Authorization: Bearer $HOOKRELAY_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"tenant_id":"acme"}'
+export HOOKRELAY_API_KEY=hrk_...
+
+# 2. Register a webhook destination. The response is the only place its signing secret appears
 curl -sS -X POST http://127.0.0.1:8090/api/v1/endpoints \
+  -H "Authorization: Bearer $HOOKRELAY_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"tenant_id":"acme","url":"http://127.0.0.1:8090/health","event_types":["invoice.paid"],"max_attempts":3}'
 
-# 2. Ingest an event with an Idempotency-Key (retrying returns 200 OK without duplicate delivery)
+# 3. Ingest an event with an Idempotency-Key (retrying returns 200 OK without duplicate delivery)
 curl -sS -X POST http://127.0.0.1:8090/api/v1/events \
+  -H "Authorization: Bearer $HOOKRELAY_API_KEY" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: inv-2026-001" \
   -d '{"tenant_id":"acme","event_type":"invoice.paid","payload":{"invoice_id":"inv_001","amount":250000}}'
@@ -78,8 +114,21 @@ curl -sS -X POST http://127.0.0.1:8090/api/v1/events \
 ### Run via Docker Compose
 
 ```bash
+export HOOKRELAY_ADMIN_TOKEN=$(openssl rand -hex 32)
 docker compose up --build
 ```
+
+The port is published on `127.0.0.1` only.
+
+### Delivery Guarantee
+
+Delivery is **at least once**. If HookRelay stops after a receiver accepted a webhook but before recording it, the webhook is sent again with the same `X-HookRelay-Delivery-ID`, so receivers should deduplicate on that header. An interrupted attempt does not count towards `max_attempts`.
+
+### Upgrading from v0.1.0
+
+The API used to be open, so existing producers, operators and Prometheus scrapers now need a token. `GET /api/v1/endpoints` no longer returns secrets. The database is migrated automatically, and deliveries left `IN_FLIGHT` by an earlier crash are attempted on the first start. If the old API was reachable by others, treat its endpoint secrets as exposed. There is no rotation API yet, so stop HookRelay, change `secret` in the `endpoints` table, and update the receivers.
+
+Requests larger than 1 MiB are now rejected. Webhooks answered with a redirect now count as failed, so register the final URL. Unless `--allow-private` is set, deliveries also ignore `HTTP_PROXY` and `HTTPS_PROXY`, because a proxy would hide the real destination from the SSRF check.
 
 ---
 
@@ -95,7 +144,7 @@ Micro-benchmarks measured via `go test -run=^$ -bench=. -benchmem ./internal/dis
 End-to-end HTTP load testing script included at [benchmarks/k6-load.js](benchmarks/k6-load.js):
 
 ```bash
-k6 run -e BASE_URL=http://127.0.0.1:8090 benchmarks/k6-load.js
+k6 run -e BASE_URL=http://127.0.0.1:8090 -e ADMIN_TOKEN=$HOOKRELAY_ADMIN_TOKEN benchmarks/k6-load.js
 ```
 
 ---

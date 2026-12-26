@@ -24,6 +24,7 @@
       --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     }
     * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
     body {
       margin: 0;
       background: var(--bg);
@@ -70,7 +71,11 @@
     .nav-link {
       font-family: var(--mono);
       color: var(--muted);
-      text-decoration: none;
+      font-size: inherit;
+      padding: 0;
+      background: none;
+      cursor: pointer;
+      border: 0;
       border-bottom: 1px solid transparent;
     }
     .nav-link:hover { color: var(--ink); border-bottom-color: var(--ink); }
@@ -211,6 +216,18 @@
     }
     .btn-outline:hover { background: var(--subtle); }
     .empty { padding: 20px; text-align: center; color: var(--faint); font-size: 13px; }
+    .login { max-width: 360px; margin: 64px auto; padding: 22px; display: grid; gap: 10px; }
+    .login h2 { margin: 0; font-size: 14.5px; font-weight: 600; }
+    .login label { font-size: 12.5px; color: var(--muted); }
+    .login input {
+      font-family: var(--mono);
+      font-size: 12.5px;
+      padding: 8px 10px;
+      border: 1px solid var(--rule-strong);
+      border-radius: 4px;
+    }
+    .login-error { margin: 0; color: var(--red); font-size: 12.5px; }
+    .login-error:empty { display: none; }
     @media (max-width: 960px) {
       .telemetry { grid-template-columns: repeat(3, 1fr); }
       .t-cell { border-bottom: 1px solid var(--rule); }
@@ -223,13 +240,22 @@
       <span>HookRelay</span>
       <span class="brand-tag">HMAC-SHA256 · IDEMPOTENCY · DLQ</span>
     </div>
-    <div class="nav-actions">
-      <a class="nav-link" href="/metrics">Prometheus /metrics ↗</a>
+    <div class="nav-actions" id="session-actions" hidden>
+      <button class="nav-link" onclick="openMetrics()">Prometheus /metrics ↗</button>
       <button class="btn-outline" onclick="refreshAll()">Refresh</button>
+      <button class="btn-outline" onclick="showLogin()">Sign out</button>
     </div>
   </header>
 
-  <main class="container">
+  <form class="card login" id="login" onsubmit="login(event)">
+    <h2>Operator sign-in</h2>
+    <label for="token">Admin token</label>
+    <input id="token" type="password" autocomplete="off" required />
+    <p class="login-error" id="login-error" role="alert"></p>
+    <button class="btn-primary">Sign in</button>
+  </form>
+
+  <main class="container" id="console" hidden>
     <section class="telemetry" id="kpis"></section>
 
     <section class="card">
@@ -263,7 +289,40 @@
   </main>
 
   <script>
+    const TOKEN_KEY = 'hookrelay_admin_token';
     let currentFilter = '';
+
+    // Tenants control event types, IDs and URLs shown here, so nothing reaches innerHTML unescaped.
+    const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+    const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ESCAPES[c]);
+
+    function showLogin(message) {
+      sessionStorage.removeItem(TOKEN_KEY);
+      document.getElementById('login-error').textContent = message || '';
+      document.getElementById('login').hidden = false;
+      document.getElementById('console').hidden = true;
+      document.getElementById('session-actions').hidden = true;
+    }
+
+    // api sends an authenticated request. It returns null after a 401 or 403, having shown the login form.
+    async function api(path, options) {
+      const token = sessionStorage.getItem(TOKEN_KEY);
+      const res = await fetch(path, { ...options, headers: { Authorization: `Bearer ${token}` } });
+      if (res.status === 401 || res.status === 403) {
+        // Ignore a late reply to a token that has since been replaced.
+        if (token === sessionStorage.getItem(TOKEN_KEY)) showLogin('That admin token was not accepted.');
+        return null;
+      }
+      return res;
+    }
+
+    async function login(event) {
+      event.preventDefault();
+      const input = document.getElementById('token');
+      sessionStorage.setItem(TOKEN_KEY, input.value.trim());
+      input.value = '';
+      await refreshAll();
+    }
 
     function setFilter(status, btn) {
       currentFilter = status;
@@ -273,10 +332,16 @@
     }
 
     async function refreshAll() {
+      if (!sessionStorage.getItem(TOKEN_KEY)) return;
       const q = currentFilter ? `?status=${encodeURIComponent(currentFilter)}` : '';
-      const [sRes, dRes] = await Promise.all([fetch('/api/v1/stats'), fetch('/api/v1/deliveries' + q)]);
+      const [sRes, dRes] = await Promise.all([api('/api/v1/stats'), api('/api/v1/deliveries' + q)]);
+      if (!sRes || !dRes) return;
       const stats = await sRes.json();
       const del = await dRes.json();
+      if (!sessionStorage.getItem(TOKEN_KEY)) return;
+      document.getElementById('login').hidden = true;
+      document.getElementById('console').hidden = false;
+      document.getElementById('session-actions').hidden = false;
       const by = stats.store.by_status || {};
 
       document.getElementById('kpis').innerHTML = `
@@ -291,22 +356,35 @@
       const rows = del.deliveries || [];
       document.getElementById('deliveries-body').innerHTML = rows.length ? rows.map(d => `
         <tr>
-          <td><code>${d.id}</code></td>
-          <td><strong>${d.tenant_id}</strong></td>
-          <td><code>${d.event_type}</code></td>
-          <td><code style="color:var(--muted)">${d.endpoint_url}</code></td>
+          <td><code>${esc(d.id)}</code></td>
+          <td><strong>${esc(d.tenant_id)}</strong></td>
+          <td><code>${esc(d.event_type)}</code></td>
+          <td><code style="color:var(--muted)">${esc(d.endpoint_url)}</code></td>
           <td><span class="status ${d.status}"><i></i>${d.status}</span></td>
           <td class="num">${d.attempt_count} / ${d.max_attempts}</td>
           <td class="num">${d.last_status_code || 'ERR'} · ${d.last_latency_ms || 0}ms</td>
-          <td>${d.status === 'DEAD_LETTER' ? `<button class="btn-primary" onclick="replay('${d.id}')">Replay DLQ</button>` : '<span class="num">—</span>'}</td>
+          <td>${d.status === 'DEAD_LETTER' ? `<button class="btn-primary" data-replay="${esc(d.id)}">Replay DLQ</button>` : '<span class="num">—</span>'}</td>
         </tr>
       `).join('') : '<tr><td colspan="8" class="empty">No deliveries match this filter.</td></tr>';
     }
 
     async function replay(id) {
-      await fetch(`/api/v1/deliveries/${id}/replay`, { method: 'POST' });
-      await refreshAll();
+      if (await api(`/api/v1/deliveries/${encodeURIComponent(id)}/replay`, { method: 'POST' })) await refreshAll();
     }
+
+    // A plain link cannot carry the Authorization header.
+    async function openMetrics() {
+      const tab = window.open('', '_blank');
+      const res = await api('/metrics');
+      if (!res) { tab?.close(); return; }
+      const url = URL.createObjectURL(new Blob([await res.text()], { type: 'text/plain' }));
+      if (tab) tab.location = url;
+    }
+
+    document.getElementById('deliveries-body').addEventListener('click', e => {
+      const btn = e.target.closest('[data-replay]');
+      if (btn) replay(btn.dataset.replay);
+    });
 
     refreshAll();
     setInterval(refreshAll, 3000);

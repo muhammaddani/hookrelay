@@ -192,7 +192,7 @@ func (d *Dispatcher) DeliverOne(ctx context.Context, dlv store.Delivery) {
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "HookRelay/0.1")
+	req.Header.Set("User-Agent", "HookRelay/0.2")
 	req.Header.Set(signing.HeaderTimestamp, strconv.FormatInt(ts, 10))
 	req.Header.Set(signing.HeaderSignature, sig)
 	req.Header.Set(signing.HeaderDelivery, dlv.ID)

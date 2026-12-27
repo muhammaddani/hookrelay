@@ -42,6 +42,7 @@ flowchart LR
 ## Key Production Capabilities
 
 - **Authenticated, Tenant-Scoped API:** Every API route and `/metrics` requires a bearer token. Tenant API keys are stored as hashes and only reach their own tenant's data. Endpoint secrets are returned once, at creation.
+- **Secrets Encrypted at Rest:** Endpoint signing secrets are stored with AES-256-GCM, bound to their endpoint. The key comes from the environment and is never written to the database.
 - **Crash Recovery:** Workers hold deliveries under a lease. If the process dies mid-delivery, the delivery is attempted again once the lease expires (50 seconds by default).
 - **HMAC-SHA256 Signed Webhooks & Replay Protection:** Every outbound request carries `X-HookRelay-Timestamp`, `X-HookRelay-Signature: v1=<hmac>`, and `X-HookRelay-Delivery-ID`, verified in constant time (`crypto/subtle`) with configurable replay tolerance.
 - **Transactional Idempotency Keys:** `UNIQUE(tenant_id, idempotency_key)` deduplicates producer retries atomically, preventing duplicate downstream webhook fan-outs.
@@ -60,10 +61,21 @@ flowchart LR
 ```bash
 go build -o hookrelay ./cmd/hookrelay
 export HOOKRELAY_ADMIN_TOKEN=$(openssl rand -hex 32)
+export HOOKRELAY_ENCRYPTION_KEY=$(openssl rand -hex 32)  # keep a copy, see below
 ./hookrelay --listen 127.0.0.1:8090 --workers 16 --allow-private
 ```
 
 Open the embedded Operations Console at `http://127.0.0.1:8090/` and sign in with the admin token. If `HOOKRELAY_ADMIN_TOKEN` is not set, HookRelay generates a token for that run and prints it to stderr. It refuses to start without one when listening on a non-loopback address.
+
+### Encryption Key
+
+`HOOKRELAY_ENCRYPTION_KEY` is 64 hex characters (32 bytes) and encrypts the endpoint signing secrets in the database. HookRelay does not start without it, or with a different key than the database was created with.
+
+- **Store a copy of the key apart from database backups.** If it is lost, the stored secrets cannot be recovered and every endpoint must be registered again in a new database. A backup and the key together reveal the secrets.
+- Only signing secrets are encrypted. Event payloads and destination URLs are stored as they are.
+- The key cannot be changed yet for an existing database.
+
+To change the signing secret of an endpoint, stop HookRelay, write the new value to `secret` in the `endpoints` table, and start it again. The new value is encrypted at startup. Deliveries that were already queued keep the old secret.
 
 ### Authentication
 
@@ -115,6 +127,7 @@ curl -sS -X POST http://127.0.0.1:8090/api/v1/events \
 
 ```bash
 export HOOKRELAY_ADMIN_TOKEN=$(openssl rand -hex 32)
+export HOOKRELAY_ENCRYPTION_KEY=$(openssl rand -hex 32)  # keep a copy, see below
 docker compose up --build
 ```
 
@@ -124,9 +137,15 @@ The port is published on `127.0.0.1` only.
 
 Delivery is **at least once**. If HookRelay stops after a receiver accepted a webhook but before recording it, the webhook is sent again with the same `X-HookRelay-Delivery-ID`, so receivers should deduplicate on that header. An interrupted attempt does not count towards `max_attempts`.
 
+### Upgrading from v0.2.0
+
+Set `HOOKRELAY_ENCRYPTION_KEY` before the first start. HookRelay then encrypts the existing secrets and rewrites the database file, so the plain-text values do not remain in it. This needs free disk space of up to twice the size of the database, and takes longer on a large one.
+
+Back up the database first, and delete that backup once the upgrade works: it still holds the secrets in plain text, like any older one. If others could read such a file, change the secrets. Do not go back to v0.2.0 with an upgraded database, because it would sign webhooks with the encrypted values.
+
 ### Upgrading from v0.1.0
 
-The API used to be open, so existing producers, operators and Prometheus scrapers now need a token. `GET /api/v1/endpoints` no longer returns secrets. The database is migrated automatically, and deliveries left `IN_FLIGHT` by an earlier crash are attempted on the first start. If the old API was reachable by others, treat its endpoint secrets as exposed. There is no rotation API yet, so stop HookRelay, change `secret` in the `endpoints` table, and update the receivers.
+The API used to be open, so existing producers, operators and Prometheus scrapers now need a token. `GET /api/v1/endpoints` no longer returns secrets. The database is migrated automatically, and deliveries left `IN_FLIGHT` by an earlier crash are attempted on the first start. If the old API was reachable by others, treat its endpoint secrets as exposed. There is no rotation API yet, so [change them in the database](#encryption-key) and update the receivers.
 
 Requests larger than 1 MiB are now rejected. Webhooks answered with a redirect now count as failed, so register the final URL. Unless `--allow-private` is set, deliveries also ignore `HTTP_PROXY` and `HTTPS_PROXY`, because a proxy would hide the real destination from the SSRF check.
 

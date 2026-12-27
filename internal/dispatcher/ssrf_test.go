@@ -118,7 +118,7 @@ func countingServer(t *testing.T, hits *atomic.Int32) *httptest.Server {
 // deliver makes one attempt at url and returns the stored result.
 func deliver(t *testing.T, url string, allowPrivate bool) store.Delivery {
 	t.Helper()
-	st, err := store.Open(":memory:")
+	st, err := store.Open(":memory:", make([]byte, store.KeySize))
 	if err != nil {
 		t.Fatal(err)
 	}

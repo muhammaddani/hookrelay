@@ -18,14 +18,19 @@ const adminToken = "test-admin-token"
 
 func newServer(t *testing.T, token string) (*api.Server, *store.Store) {
 	t.Helper()
-	st, err := store.Open(":memory:")
+	return newLimitedServer(t, token, 100)
+}
+
+func newLimitedServer(t *testing.T, token string, eventsPerMinute int) (*api.Server, *store.Store) {
+	t.Helper()
+	st, err := store.Open(":memory:", make([]byte, store.KeySize))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	// The dispatcher is not running, so deliveries keep the state each test gives them.
 	disp := dispatcher.New(st, dispatcher.Config{AllowPrivate: true}, nil)
-	return api.NewServer(st, disp, ratelimit.New(100, time.Minute), true, token), st
+	return api.NewServer(st, disp, ratelimit.New(eventsPerMinute, time.Minute), true, token), st
 }
 
 func do(srv http.Handler, method, path, authorization, body string) *httptest.ResponseRecorder {

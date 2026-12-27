@@ -6,6 +6,7 @@ services:
       - "127.0.0.1:8090:8090"
     environment:
       HOOKRELAY_ADMIN_TOKEN: ${HOOKRELAY_ADMIN_TOKEN:?set HOOKRELAY_ADMIN_TOKEN to a random secret}
+      HOOKRELAY_ENCRYPTION_KEY: ${HOOKRELAY_ENCRYPTION_KEY:?set HOOKRELAY_ENCRYPTION_KEY to 64 random hex characters and keep a copy}
     stop_grace_period: 20s
     command: ["--listen", "0.0.0.0:8090", "--db", "/data/hookrelay.db", "--workers", "16", "--allow-private"]
     volumes:

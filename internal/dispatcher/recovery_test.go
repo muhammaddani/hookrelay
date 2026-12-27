@@ -2,6 +2,7 @@ package dispatcher_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -15,7 +16,7 @@ import (
 
 func openWithDeliveries(t *testing.T, url string, n int) *store.Store {
 	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "relay.db"))
+	st, err := store.Open(filepath.Join(t.TempDir(), "relay.db"), make([]byte, store.KeySize))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -137,5 +138,26 @@ func TestShutdownFinishesInFlightAndReleasesTheRest(t *testing.T) {
 	}
 	if got := count(t, st, store.StatusInFlight); got != 0 {
 		t.Errorf("%d deliveries left IN_FLIGHT", got)
+	}
+}
+
+// A webhook without a valid signature would teach receivers to accept forgeries.
+func TestUnreadableSecretIsNeverSentUnsigned(t *testing.T) {
+	var hits atomic.Int32
+	receiver := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits.Add(1) }))
+	defer receiver.Close()
+	st := openWithDeliveries(t, receiver.URL, 2)
+	claimed, err := st.ClaimDueDeliveries(time.Now().Add(time.Second), 10, time.Minute)
+	if err != nil || len(claimed) != 2 {
+		t.Fatalf("claimed %d, %v", len(claimed), err)
+	}
+	claimed[0].SecretErr = errors.New("damaged")
+	claimed[1].EndpointSecret = ""
+	disp := dispatcher.New(st, dispatcher.Config{AllowPrivate: true}, nil)
+	for _, d := range claimed {
+		disp.DeliverOne(context.Background(), d)
+	}
+	if hits.Load() != 0 || count(t, st, store.StatusDeadLetter) != 2 || disp.Counters.DeadLettered.Load() != 2 {
+		t.Errorf("sent %d, dead-lettered %d", hits.Load(), count(t, st, store.StatusDeadLetter))
 	}
 }

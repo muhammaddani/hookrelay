@@ -180,6 +180,14 @@ func (d *Dispatcher) DeliverOne(ctx context.Context, dlv store.Delivery) {
 		return
 	}
 
+	if dlv.SecretErr != nil || dlv.EndpointSecret == "" {
+		d.logger.Error("signing secret is not readable", "delivery_id", dlv.ID, "endpoint_id", dlv.EndpointID)
+		if d.record(dlv, store.StatusDeadLetter, attempt, 0, "signing secret cannot be read; register the endpoint again", 0, time.Now()) {
+			d.Counters.DeadLettered.Add(1)
+		}
+		return
+	}
+
 	now := time.Now().UTC()
 	ts := now.Unix()
 	payloadBytes := []byte(dlv.Payload)

@@ -25,6 +25,7 @@ import (
 
 const (
 	adminTokenEnv      = "HOOKRELAY_ADMIN_TOKEN"
+	encryptionKeyEnv   = "HOOKRELAY_ENCRYPTION_KEY"
 	minAdminTokenBytes = 16
 )
 
@@ -48,7 +49,13 @@ func run() int {
 		return 1
 	}
 
-	st, err := store.Open(*dbPath)
+	key, err := parseEncryptionKey(os.Getenv(encryptionKeyEnv))
+	if err != nil {
+		logger.Error("refusing to start", "error", err)
+		return 1
+	}
+
+	st, err := store.Open(*dbPath, key)
 	if err != nil {
 		logger.Error("failed to open store", "error", err)
 		return 1
@@ -104,6 +111,20 @@ func run() int {
 	_ = httpSrv.Shutdown(shutdownCtx)
 	<-dispatcherDone
 	return exitCode
+}
+
+// parseEncryptionKey decodes the key that protects endpoint secrets in the database. It is never
+// generated here: a key that is lost with the process would make the stored secrets unreadable.
+func parseEncryptionKey(configured string) ([]byte, error) {
+	configured = strings.TrimSpace(configured)
+	if configured == "" {
+		return nil, fmt.Errorf("set %s to %d random bytes in hex (openssl rand -hex %d) and keep a copy", encryptionKeyEnv, store.KeySize, store.KeySize)
+	}
+	key, err := hex.DecodeString(configured)
+	if err != nil || len(key) != store.KeySize {
+		return nil, fmt.Errorf("%s must be exactly %d hex characters", encryptionKeyEnv, store.KeySize*2)
+	}
+	return key, nil
 }
 
 // resolveAdminToken returns the configured admin token. On loopback it generates one when none is

@@ -28,7 +28,7 @@ func adminRequest(method, target string, body io.Reader) *http.Request {
 }
 
 func TestEndToEndIdempotencyHMACRetriesDLQAndReplay(t *testing.T) {
-	st, err := store.Open(":memory:")
+	st, err := store.Open(":memory:", make([]byte, store.KeySize))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -174,7 +174,7 @@ func BenchmarkHMACSign(b *testing.B) {
 }
 
 func BenchmarkIdempotentEventIngest(b *testing.B) {
-	st, err := store.Open(":memory:")
+	st, err := store.Open(":memory:", make([]byte, store.KeySize))
 	if err != nil {
 		b.Fatal(err)
 	}

@@ -55,7 +55,6 @@ type Delivery struct {
 	EndpointID     string         `json:"endpoint_id"`
 	TenantID       string         `json:"tenant_id"`
 	EndpointURL    string         `json:"endpoint_url"`
-	EndpointSecret string         `json:"-"`
 	EventType      string         `json:"event_type"`
 	Payload        string         `json:"payload"`
 	TraceID        string         `json:"trace_id"`
@@ -72,6 +71,9 @@ type Delivery struct {
 	CreatedAt     time.Time `json:"created_at"`
 	// Recovered marks a claim taken over from a worker that never finished.
 	Recovered bool `json:"-"`
+	// EndpointSecret signs the webhook. Only ClaimDueDeliveries sets it, or SecretErr if it is unreadable.
+	EndpointSecret string `json:"-"`
+	SecretErr      error  `json:"-"`
 }
 
 // MetricsSnapshot summarizes operational counts for Prometheus and the dashboard.
@@ -86,12 +88,18 @@ var ErrNotFound = errors.New("record not found")
 
 // Store manages durable webhook state in SQLite (or Postgres-compatible SQL schema).
 type Store struct {
-	mu sync.Mutex
-	db *sql.DB
+	mu      sync.Mutex
+	db      *sql.DB
+	secrets sealer
 }
 
-// Open initializes the SQLite database and applies the schema.
-func Open(dsn string) (*Store, error) {
+// Open initializes the SQLite database, applies the schema, and encrypts endpoint secrets that are
+// still in plain text. The key must have KeySize bytes and stay the same for the life of the database.
+func Open(dsn string, key []byte) (*Store, error) {
+	secrets, err := newSealer(key)
+	if err != nil {
+		return nil, err
+	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open store %q: %w", dsn, err)
@@ -151,12 +159,23 @@ func Open(dsn string) (*Store, error) {
 		key_hash TEXT NOT NULL UNIQUE,
 		created_at TEXT NOT NULL
 	);
+
+	CREATE TABLE IF NOT EXISTS settings (
+		name TEXT PRIMARY KEY,
+		value TEXT NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_deliveries_plain ON deliveries(id) WHERE ` + plainDeliveries + `;
 	`
 	if _, err := db.Exec(schema); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
-	return &Store{db: db}, nil
+	s := &Store{db: db, secrets: secrets}
+	if err := s.protectSecrets(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
 }
 
 // Close closes the database handle.
@@ -182,11 +201,15 @@ func (s *Store) CreateEndpoint(ep Endpoint) (Endpoint, error) {
 	ep.Enabled = true
 	ep.CreatedAt = time.Now().UTC()
 
+	sealed, err := s.secrets.seal(ep.Secret, ep.ID)
+	if err != nil {
+		return Endpoint{}, fmt.Errorf("encrypt endpoint secret: %w", err)
+	}
 	typesJSON, _ := json.Marshal(ep.EventTypes)
-	_, err := s.db.Exec(
+	_, err = s.db.Exec(
 		`INSERT INTO endpoints (id, tenant_id, url, secret, event_types_json, max_attempts, enabled, created_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		ep.ID, ep.TenantID, ep.URL, ep.Secret, string(typesJSON), ep.MaxAttempts, 1, ep.CreatedAt.Format(time.RFC3339Nano),
+		ep.ID, ep.TenantID, ep.URL, sealed, string(typesJSON), ep.MaxAttempts, 1, ep.CreatedAt.Format(time.RFC3339Nano),
 	)
 	if err != nil {
 		return Endpoint{}, fmt.Errorf("insert endpoint: %w", err)
@@ -300,23 +323,23 @@ func (s *Store) IngestEvent(ev Event) (Event, []Delivery, bool, error) {
 	}
 
 	type matchedEP struct {
-		id          string
-		url         string
-		secret      string
-		maxAttempts int
+		id           string
+		url          string
+		sealedSecret string // valid for the delivery too, which has the same endpoint ID
+		maxAttempts  int
 	}
 	var targets []matchedEP
 	for epRows.Next() {
-		var id, url, secret, typesJSON string
+		var id, url, sealed, typesJSON string
 		var maxAtt int
-		if err := epRows.Scan(&id, &url, &secret, &typesJSON, &maxAtt); err != nil {
+		if err := epRows.Scan(&id, &url, &sealed, &typesJSON, &maxAtt); err != nil {
 			_ = epRows.Close()
 			return Event{}, nil, false, err
 		}
 		var types []string
 		_ = json.Unmarshal([]byte(typesJSON), &types)
 		if matchesEventType(types, ev.EventType) {
-			targets = append(targets, matchedEP{id: id, url: url, secret: secret, maxAttempts: maxAtt})
+			targets = append(targets, matchedEP{id: id, url: url, sealedSecret: sealed, maxAttempts: maxAtt})
 		}
 	}
 	_ = epRows.Close()
@@ -325,28 +348,27 @@ func (s *Store) IngestEvent(ev Event) (Event, []Delivery, bool, error) {
 	var deliveries []Delivery
 	for _, t := range targets {
 		d := Delivery{
-			ID:             newID("dlv"),
-			EventID:        ev.ID,
-			EndpointID:     t.id,
-			TenantID:       ev.TenantID,
-			EndpointURL:    t.url,
-			EndpointSecret: t.secret,
-			EventType:      ev.EventType,
-			Payload:        ev.Payload,
-			TraceID:        ev.TraceID,
-			Status:         StatusPending,
-			AttemptCount:   0,
-			MaxAttempts:    t.maxAttempts,
-			NextAttemptAt:  now,
-			UpdatedAt:      now,
-			CreatedAt:      now,
+			ID:            newID("dlv"),
+			EventID:       ev.ID,
+			EndpointID:    t.id,
+			TenantID:      ev.TenantID,
+			EndpointURL:   t.url,
+			EventType:     ev.EventType,
+			Payload:       ev.Payload,
+			TraceID:       ev.TraceID,
+			Status:        StatusPending,
+			AttemptCount:  0,
+			MaxAttempts:   t.maxAttempts,
+			NextAttemptAt: now,
+			UpdatedAt:     now,
+			CreatedAt:     now,
 		}
 		_, err = tx.Exec(
 			`INSERT INTO deliveries
 			 (id, event_id, endpoint_id, tenant_id, endpoint_url, endpoint_secret, event_type, payload, trace_id,
 			  status, attempt_count, max_attempts, last_status_code, last_error, last_latency_ms, next_attempt_at, updated_at, created_at)
 			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, '', 0, ?, ?, ?)`,
-			d.ID, d.EventID, d.EndpointID, d.TenantID, d.EndpointURL, d.EndpointSecret, d.EventType, d.Payload, d.TraceID,
+			d.ID, d.EventID, d.EndpointID, d.TenantID, d.EndpointURL, t.sealedSecret, d.EventType, d.Payload, d.TraceID,
 			string(d.Status), d.MaxAttempts, nowStr, nowStr, nowStr,
 		)
 		if err != nil {
@@ -379,8 +401,7 @@ func (s *Store) ClaimDueDeliveries(now time.Time, limit int, lease time.Duration
 	defer func() { _ = tx.Rollback() }()
 
 	rows, err := tx.Query(
-		`SELECT id, event_id, endpoint_id, tenant_id, endpoint_url, endpoint_secret, event_type, payload, trace_id,
-		        status, attempt_count, max_attempts, last_status_code, last_error, last_latency_ms, next_attempt_at, updated_at, created_at
+		`SELECT `+deliveryColumns+`, endpoint_secret
 		 FROM deliveries
 		 WHERE status IN ('PENDING', 'RETRY_SCHEDULED', 'IN_FLIGHT') AND next_attempt_at <= ?
 		 ORDER BY next_attempt_at ASC
@@ -393,11 +414,14 @@ func (s *Store) ClaimDueDeliveries(now time.Time, limit int, lease time.Duration
 
 	var claimed []Delivery
 	for rows.Next() {
-		d, err := scanDelivery(rows)
+		var sealed string
+		d, err := scanDelivery(rows, &sealed)
 		if err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
+		// One damaged row must not stop the queue, so the error travels with the delivery.
+		d.EndpointSecret, d.SecretErr = s.secrets.open(sealed, d.EndpointID)
 		claimed = append(claimed, d)
 	}
 	_ = rows.Close()
@@ -506,9 +530,7 @@ func (s *Store) ReplayDeadLetter(id, tenantID string) (Delivery, error) {
 	}
 
 	row := s.db.QueryRow(
-		`SELECT id, event_id, endpoint_id, tenant_id, endpoint_url, endpoint_secret, event_type, payload, trace_id,
-		        status, attempt_count, max_attempts, last_status_code, last_error, last_latency_ms, next_attempt_at, updated_at, created_at
-		 FROM deliveries WHERE id = ?`, id,
+		`SELECT `+deliveryColumns+` FROM deliveries WHERE id = ?`, id,
 	)
 	return scanDelivery(row)
 }
@@ -521,9 +543,7 @@ func (s *Store) ListDeliveries(tenantID, statusFilter string, limit int) ([]Deli
 	if limit <= 0 {
 		limit = 100
 	}
-	query := `SELECT id, event_id, endpoint_id, tenant_id, endpoint_url, endpoint_secret, event_type, payload, trace_id,
-	        status, attempt_count, max_attempts, last_status_code, last_error, last_latency_ms, next_attempt_at, updated_at, created_at
-	 FROM deliveries WHERE 1 = 1`
+	query := `SELECT ` + deliveryColumns + ` FROM deliveries WHERE 1 = 1`
 	var args []any
 	if tenantID != "" {
 		query += ` AND tenant_id = ?`
@@ -586,14 +606,19 @@ type rowScanner interface {
 	Scan(dest ...any) error
 }
 
-func scanDelivery(rs rowScanner) (Delivery, error) {
+// deliveryColumns are the columns scanDelivery reads. The secret is left out on purpose.
+const deliveryColumns = `id, event_id, endpoint_id, tenant_id, endpoint_url, event_type, payload, trace_id,
+	status, attempt_count, max_attempts, last_status_code, last_error, last_latency_ms, next_attempt_at, updated_at, created_at`
+
+// scanDelivery reads deliveryColumns, followed by any extra columns.
+func scanDelivery(rs rowScanner, extra ...any) (Delivery, error) {
 	var d Delivery
 	var statusStr, nextStr, updStr, crtStr string
-	err := rs.Scan(
-		&d.ID, &d.EventID, &d.EndpointID, &d.TenantID, &d.EndpointURL, &d.EndpointSecret,
+	err := rs.Scan(append([]any{
+		&d.ID, &d.EventID, &d.EndpointID, &d.TenantID, &d.EndpointURL,
 		&d.EventType, &d.Payload, &d.TraceID, &statusStr, &d.AttemptCount, &d.MaxAttempts,
 		&d.LastStatusCode, &d.LastError, &d.LastLatencyMs, &nextStr, &updStr, &crtStr,
-	)
+	}, extra...)...)
 	if err != nil {
 		return Delivery{}, err
 	}

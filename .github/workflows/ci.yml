@@ -37,6 +37,7 @@ jobs:
         env:
           HOOKRELAY_ADMIN_TOKEN: ci-only-admin-token
         run: |
+          export HOOKRELAY_ENCRYPTION_KEY=$(openssl rand -hex 32)
           docker compose up -d --build
           curl -sS --fail --retry 15 --retry-delay 1 --retry-all-errors \
             -H "Authorization: Bearer $HOOKRELAY_ADMIN_TOKEN" http://127.0.0.1:8090/api/v1/stats \

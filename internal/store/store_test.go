@@ -1,6 +1,7 @@
 package store_test
 
 import (
+	"bytes"
 	"database/sql"
 	"errors"
 	"path/filepath"
@@ -14,9 +15,11 @@ import (
 
 const lease = time.Minute
 
+var testKey = bytes.Repeat([]byte{7}, store.KeySize)
+
 func open(t *testing.T, path string) *store.Store {
 	t.Helper()
-	st, err := store.Open(path)
+	st, err := store.Open(path, testKey)
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
